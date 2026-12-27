@@ -410,7 +410,7 @@ async function main() {
     tokens: new Map(),
     nextLookup: 0,
     // High-water-mark equity for circuit-breaker check.
-    hwmEquity: equity,
+    hwmEquity: 0,
   };
   console.log(`Starting predicted-predictions-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPosFrac=${maxPosFrac}, pickRange=[${PICK_MIN_PRICE},${PICK_MAX_PRICE}], totalExposureCap=${TOTAL_EXPOSURE_FRAC}, circuitBreaker=${CIRCUIT_BREAKER_FRAC})`);
 
