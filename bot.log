@@ -1,1 +1,8 @@
 equity is not defined
+Starting predicted-predictions-week-01 bot (asset_class=prediction, tif=gtc, symbols=picked daily, commit8=45fc16d3, maxPosFrac=0.04, pickRange=[0.55,0.85], totalExposureCap=0.32, circuitBreaker=0.03)
+[2026-12-27T21:55:05.275Z] picking contracts failed, trying again next cycle: The operation was aborted due to timeout
+[2026-12-27T21:56:22.216Z] picking contracts failed, trying again next cycle: The operation was aborted due to timeout
+[2026-12-27T21:57:38.371Z] picking contracts failed, trying again next cycle: The operation was aborted due to timeout
+[2026-12-27T21:58:55.121Z] picking contracts failed, trying again next cycle: The operation was aborted due to timeout
+[2026-12-27T22:00:11.226Z] picking contracts failed, trying again next cycle: The operation was aborted due to timeout
+[2026-12-27T22:01:18.991Z] picked 1 contracts: US_X_IRAN_EFFECTIVE_CEASEFIRE_CONTINUES_EFF20318_YES.POLYMARKET
