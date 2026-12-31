@@ -11,7 +11,8 @@ Ceplok is a conservative prediction-market trading bot for **predicted-predictio
 - **Per-contract cap:** 4 % of equity (`MAX_POSITION_FRAC = 0.04`).
 - **Total exposure cap:** 32 % of equity across all open contracts (8 × 4 %). If current exposure reaches 32 %, the bot stops opening new positions until exposure drops.
 - **Price band:** reject contracts with mid price above 0.85 or below 0.55 — avoids near-certain-resolve and deep-OTM names.
-- **Circuit breaker:** if end-of-cycle equity drops ≥ 3 % below the high-water mark (the highest equity seen since the race began), the bot halts all trading until the next cycle.
+- **Circuit breaker** — A drawdown of 3% or more from peak equity (at least $100,000) halts buys permanently. Signal-driven sells remain eligible.
+- **Exit guard** — Each accepted sell blocks all buys until every exiting position is flat. Another sell on that symbol requires a lower position quantity or 30 minutes elapsed. Both guards persist in `node/bot-state.json`.
 
 ## Signal
 - **Momentum (MA crossover):** fast MA (4-price window) vs slow MA (12-price window). Buy when fast/slow − 1 > 0.4 %, sell when < −0.4 %.

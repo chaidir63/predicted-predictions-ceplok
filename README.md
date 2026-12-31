@@ -47,6 +47,8 @@ your own machine or server using `PREDICTED_API_URL` (defaults to `https://api.p
    - **Node 22+**: `cd node && CT_API_KEY=... RACE_COMMIT8=... node bot.mjs` (defaults to `https://api.predicted.gg`)
    - **Python 3.13**: `cd python && CT_API_KEY=... RACE_COMMIT8=... python3 main.py` (defaults to `https://api.predicted.gg`)
 
+Keep `node/bot-state.json` across restarts. A 3% drawdown from peak equity (starting at $100,000) permanently blocks buys. Pending exits also block all buys until flat. After an accepted sell, the bot waits for holdings in that symbol to decrease or 30 minutes to pass before selling it again.
+
 ## Scoring summary
 
 - **Primary metric**: Annualized `MPPM(gamma = 10)` over daily splits (`365` periods/year). High daily volatility

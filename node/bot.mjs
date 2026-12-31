@@ -22,6 +22,7 @@
 //   ONCE                             Set to "1" to run a single evaluation cycle and exit
 
 import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -42,8 +43,12 @@ const PICK_MIN_PRICE = 0.55;
 const PICK_MAX_PRICE = 0.85;
 // Max total fraction of equity across all open contracts (exposure cap).
 const TOTAL_EXPOSURE_FRAC = 0.32;
-// Circuit breaker: halt trading if equity drops 3 % below the high-water mark.
+// Circuit breaker: halt buys if equity drops 3 % below the high-water mark.
 const CIRCUIT_BREAKER_FRAC = 0.03;
+const INITIAL_EQUITY = 100_000;
+const SELL_COOLDOWN_MS = 30 * 60_000;
+const STATE_FILE = new URL('./bot-state.json', import.meta.url);
+const STATE_TMP = new URL('./bot-state.json.tmp', import.meta.url);
 const PICK_MAX_SPREAD = 0.05;
 // A contract picked on any day of the seven-day race ends after it.
 const MIN_DAYS_TO_END = 8;
@@ -250,24 +255,66 @@ function floorQty(qty) {
   return (Math.floor(qty * scale + 1e-9) / scale).toFixed(QTY_DECIMALS);
 }
 
+function loadGuards() {
+  let saved;
+  try {
+    saved = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err; // Never silently discard a halt or pending sell.
+    return { hwmEquity: INITIAL_EQUITY, halted: false, lastSell: new Map() };
+  }
+  if (!Number.isFinite(saved?.hwmEquity) || saved.hwmEquity <= 0 || typeof saved.halted !== 'boolean' ||
+      !saved.lastSell || typeof saved.lastSell !== 'object' || Array.isArray(saved.lastSell) ||
+      !Array.isArray(saved.exitSymbols)) {
+    throw new Error('Invalid bot-state.json, refusing to trade');
+  }
+  const lastSell = new Map(Object.entries(saved.lastSell));
+  const exitSymbols = new Set(saved.exitSymbols);
+  if (exitSymbols.size !== lastSell.size || [...lastSell].some(([symbol, sell]) =>
+    !symbol || !exitSymbols.has(symbol) || !Number.isFinite(sell?.qty) || sell.qty <= 0 ||
+    !Number.isSafeInteger(sell.at) || sell.at < 0)) {
+    throw new Error('Invalid exit records in bot-state.json, refusing to trade');
+  }
+  return { hwmEquity: Math.max(INITIAL_EQUITY, saved.hwmEquity), halted: saved.halted, lastSell };
+}
+
+function saveGuards({ hwmEquity, halted, lastSell }) {
+  // Every accepted sell is an exit until flat. Keep a single source of truth in memory.
+  writeFileSync(STATE_TMP, JSON.stringify({
+    hwmEquity, halted, lastSell: Object.fromEntries(lastSell), exitSymbols: [...lastSell.keys()],
+  }));
+  renameSync(STATE_TMP, STATE_FILE);
+}
+
 async function step(state) {
-  const [account, posList] = await Promise.all([
-    apiJson(state.baseUrl, state.apiKey, '/v1/account'),
-    apiJson(state.baseUrl, state.apiKey, '/v1/positions'),
-  ]);
+  const account = await apiJson(state.baseUrl, state.apiKey, '/v1/account');
   const equity = Number(account.equity ?? 0);
   if (!Number.isFinite(equity) || equity <= 0) {
     throw new Error('Account equity unavailable or non-positive');
   }
-  const positions = new Map(
-    (posList.items ?? []).map((p) => [
-      String(p.symbol),
-      {
-        qty: Number(p.qty ?? 0),
-        qtyText: String(p.qty ?? '0'),
-      },
-    ]),
-  );
+  state.hwmEquity = Math.max(state.hwmEquity, equity);
+  const drawdown = (state.hwmEquity - equity) / state.hwmEquity;
+  if (!state.halted && drawdown >= CIRCUIT_BREAKER_FRAC) {
+    state.halted = true;
+    console.error(`[${new Date().toISOString()}] circuit breaker: equity ${equity.toFixed(2)} is ${(drawdown * 100).toFixed(1)}% below HWM ${state.hwmEquity.toFixed(2)}, buys halted`);
+  }
+
+  // Persist the breaker even if the positions request fails.
+  saveGuards(state);
+  const posList = await apiJson(state.baseUrl, state.apiKey, '/v1/positions');
+  // Only infer a closed position from a complete snapshot.
+  if (!Array.isArray(posList?.items) || posList.has_more || posList.items.some((p) =>
+    !p?.symbol || p.qty == null || !String(p.qty).trim() || !Number.isFinite(Number(p.qty)))) {
+    throw new Error('Incomplete positions snapshot');
+  }
+  const positions = new Map(posList.items.map((p) => [
+    String(p.symbol), { qty: Number(p.qty), qtyText: String(p.qty) },
+  ]));
+  const pendingCount = state.lastSell.size;
+  for (const symbol of state.lastSell.keys()) {
+    if ((positions.get(symbol)?.qty ?? 0) === 0) state.lastSell.delete(symbol);
+  }
+  if (state.lastSell.size !== pendingCount) saveGuards(state);
 
   const symbols = await currentSymbols(state, positions);
   let publicPrices = null;
@@ -278,13 +325,6 @@ async function step(state) {
       console.error(`[${new Date().toISOString()}] price source failed, cycle skipped: ${err.message}`);
       return;
     }
-  }
-
-  // High-water-mark update and circuit-breaker check.
-  if (!state.hwmEquity || equity > state.hwmEquity) state.hwmEquity = equity;
-  if (state.hwmEquity > 0 && (state.hwmEquity - equity) / state.hwmEquity >= CIRCUIT_BREAKER_FRAC) {
-    console.error(`[${new Date().toISOString()}] circuit breaker: equity ${equity.toFixed(2)} is ${(((state.hwmEquity - equity) / state.hwmEquity) * 100).toFixed(1)}% below HWM ${state.hwmEquity.toFixed(2)}, halting`);
-    return;
   }
 
   // Exposure cap: if total open notional >= 32 % of equity, block new buys (sells still allowed).
@@ -323,7 +363,16 @@ async function step(state) {
     const deltaNotional = targetNotional - currentValue;
     if (Math.abs(deltaNotional) < equity * 0.01) continue;
 
-    if (deltaNotional > 0 && !canOpen) continue; // Exposure cap reached — only sells allowed.
+    if (deltaNotional > 0) {
+      // Include exits accepted earlier in this cycle.
+      if (state.halted || state.lastSell.size > 0 || !canOpen) continue;
+    } else {
+      const sell = state.lastSell.get(symbol);
+      if (sell && pos.qty >= sell.qty && Date.now() - sell.at < SELL_COOLDOWN_MS) {
+        console.log(`[${new Date().toISOString()}] ${symbol} sell skipped: qty ${pos.qty} has not decreased from ${sell.qty}, 30-minute cooldown active`);
+        continue;
+      }
+    }
     state.seq += 1;
     const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
     let orderRequest;
@@ -361,6 +410,11 @@ async function step(state) {
       // Refused: the market is closed, say, or has left the list. The other symbols still get their turn.
       console.error(`[${new Date().toISOString()}] ${symbol} order refused: ${err.message}`);
       continue;
+    }
+    if (orderRequest.side === 'sell') {
+      // Compare holdings against the pre-order position even for a partial sell.
+      state.lastSell.set(symbol, { qty: pos.qty, at: Date.now() });
+      saveGuards(state);
     }
     const orderStatus = accepted.order?.status ?? 'accepted';
     const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
@@ -409,8 +463,7 @@ async function main() {
     nextPick: 0,
     tokens: new Map(),
     nextLookup: 0,
-    // High-water-mark equity for circuit-breaker check.
-    hwmEquity: 0,
+    ...loadGuards(),
   };
   console.log(`Starting predicted-predictions-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPosFrac=${maxPosFrac}, pickRange=[${PICK_MIN_PRICE},${PICK_MAX_PRICE}], totalExposureCap=${TOTAL_EXPOSURE_FRAC}, circuitBreaker=${CIRCUIT_BREAKER_FRAC})`);
 
